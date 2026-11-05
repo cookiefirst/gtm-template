@@ -2,9 +2,11 @@ homepage: "https://cookiefirst.com"
 documentation: "https://support.cookiefirst.com/hc/en-us/articles/4410412855441-Google-Tag-Manager-and-Google-Consent-Mode-v2"
 versions:
   # Latest version
+  - sha: 982956f4be50c7014242099299cc6197ed734037
+    changeNotes: Register the consent listener reliably and load consent.js once
+  # Older versions
   - sha: 61abc1270a90902a93987a199ee33046a4729d2b
     changeNotes: Fix for users not loading banner over GTM
-  # Older versions
   - sha: d934c81e8507fe6f53ed446dd138f55d325c8cbe
     changeNotes: Fixed check for presence of local storage item
   - sha: 10691edcd060427571fd71850bd9e5a8e7ecf997
