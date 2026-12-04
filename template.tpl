@@ -183,8 +183,20 @@ const gtagSet = require('gtagSet');
 const getUrl = require('getUrl');
 const JSON = require('JSON');
 const localStorage = require('localStorage');  // Integrated the local storage API
+const copyFromWindow = require('copyFromWindow');
+const callLater = require('callLater');
+const getTimestampMillis = require('getTimestampMillis');
+const templateStorage = require('templateStorage');
 
 const LOCALSTORAGE_ITEM_NAME = 'cookiefirst-consent';
+const LISTENER_FUNCTION_NAME = 'addCFGTMConsentListener';
+// Stop waiting for the banner to define its listener function after this long.
+const LISTENER_POLL_TIMEOUT_MS = 10000;
+// templateStorage keys, shared by all firings of this template on the page.
+const STORAGE_INITIALIZED = 'initialized';
+const STORAGE_LISTENER_REGISTERED = 'listenerRegistered';
+const STORAGE_LISTENER_POLLING = 'listenerPolling';
+const STORAGE_LISTENER_DEADLINE = 'listenerDeadline';
 
 // Get the API key the user input into the text field
 const apiKey = data.apiKey;
@@ -241,10 +253,16 @@ const url = 'https://consent.cookiefirst.com/sites/' + host + '-' + apiKey + '/c
 logToConsole(url);
 
 const onSuccess = () => {
+    // Give the banner bundle the full wait time once consent.js has loaded.
+    if (templateStorage.getItem(STORAGE_LISTENER_POLLING)) {
+        templateStorage.setItem(STORAGE_LISTENER_DEADLINE, getTimestampMillis() + LISTENER_POLL_TIMEOUT_MS);
+    }
     data.gtmOnSuccess();
 };
 
 const onFailure = () => {
+    // Without consent.js the banner won't load, so stop waiting for it.
+    templateStorage.setItem(STORAGE_LISTENER_DEADLINE, 0);
     data.gtmOnFailure();
 };
 
@@ -260,6 +278,26 @@ const processConsentObject = (consentObject) => {
     };
     logToConsole('consentModeStates: ', consentModeStates);
     updateConsentState(consentModeStates);
+};
+
+// Check if local storage permission is granted and item exists before processing
+const applyStoredConsent = () => {
+  if (queryPermission('access_local_storage', 'read', LOCALSTORAGE_ITEM_NAME)) {
+    const localStorageConsent = localStorage.getItem(LOCALSTORAGE_ITEM_NAME);
+    if (localStorageConsent && typeof localStorageConsent !== 'undefined') {
+      // JSON.parse returns undefined for invalid JSON
+      const consentObject = JSON.parse(localStorageConsent);
+      if (consentObject) {
+        processConsentObject(consentObject);
+      } else {
+        logToConsole('Local storage item cookiefirst-consent could not be parsed');
+      }
+    } else {
+      logToConsole('Local storage does not contain cookiefirst-consent');
+    }
+  } else {
+    logToConsole('No permission to read from local storage.');
+  }
 };
 
 const main = (data) => {
@@ -296,22 +334,31 @@ const main = (data) => {
         setDefaultConsentState(defaultState);
     }
 
-  // Check if local storage permission is granted and item exists before processing
-if (queryPermission('access_local_storage', 'read', LOCALSTORAGE_ITEM_NAME)) {
-  const localStorageConsent = localStorage.getItem(LOCALSTORAGE_ITEM_NAME);
-  if (localStorageConsent && typeof localStorageConsent !== 'undefined') {
-    const consentObject = JSON.parse(localStorageConsent);
-    processConsentObject(consentObject);
+  applyStoredConsent();
+
+  // The banner defines addCFGTMConsentListener only once its module bundle has
+  // run, which is after consent.js has loaded. Wait for it, then register.
+  startListenerPolling();
+
+  // If the URL input by the user matches the permissions set for the template,
+  // inject the script with the onSuccess and onFailure methods as callbacks.
+  // The API key is the cache token, so GTM creates at most one script element
+  // for this URL even if injectScript is called again.
+  if (!apiKey) {
+    logToConsole('No API key provided, so do not load the consent.js file');
+    data.gtmOnSuccess();
+  } else if (queryPermission('inject_script', url)) {
+    injectScript(url, onSuccess, onFailure, apiKey);
   } else {
-    logToConsole('Local storage does not contain cookiefirst-consent');
+    logToConsole('Template: Script load failed due to permissions mismatch.');
+    data.gtmOnFailure();
   }
-} else {
-  logToConsole('No permission to read from local storage.');
-}
+};
+
 /**
- * Add event listener to trigger update when consent changes
+ * Listener that triggers an update when consent changes
  */
-callInWindow('addCFGTMConsentListener', (consentObject) => {
+const consentListener = (consentObject) => {
   // Check local storage again within the event listener
   if (queryPermission('access_local_storage', 'read', LOCALSTORAGE_ITEM_NAME)) {
     const localStorageConsent = localStorage.getItem(LOCALSTORAGE_ITEM_NAME);
@@ -323,26 +370,59 @@ callInWindow('addCFGTMConsentListener', (consentObject) => {
   } else {
     logToConsole('No permission to read from local storage.');
   }
-});
-
-  // If the URL input by the user matches the permissions set for the template,
-// inject the script with the onSuccess and onFailure methods as callbacks.
- 
-if (!apiKey) {
-    logToConsole('No API key provided, so do not load the consent.js file');
-   
-} else {  
-if (queryPermission('inject_script', url)) {
-  injectScript(url, onSuccess, onFailure);
-} else {
-  logToConsole('Template: Script load failed due to permissions mismatch.');
-  }
-      }
 };
 
-main(data);
-logToConsole(data);
-data.gtmOnSuccess();
+// Registers the listener once per page. Returns true when it is registered.
+const registerListener = () => {
+  if (templateStorage.getItem(STORAGE_LISTENER_REGISTERED)) {
+    return true;
+  }
+  if (typeof copyFromWindow(LISTENER_FUNCTION_NAME) !== 'function') {
+    return false;
+  }
+  templateStorage.setItem(STORAGE_LISTENER_REGISTERED, true);
+  callInWindow(LISTENER_FUNCTION_NAME, consentListener);
+  return true;
+};
+
+const pollForListener = () => {
+  if (registerListener()) {
+    templateStorage.setItem(STORAGE_LISTENER_POLLING, false);
+    return;
+  }
+  if (getTimestampMillis() >= templateStorage.getItem(STORAGE_LISTENER_DEADLINE)) {
+    templateStorage.setItem(STORAGE_LISTENER_POLLING, false);
+    logToConsole('CookieFirst: ' + LISTENER_FUNCTION_NAME + ' was not found within ' + LISTENER_POLL_TIMEOUT_MS + ' ms, so banner consent changes are not passed to Google Consent Mode.');
+    return;
+  }
+  callLater(pollForListener);
+};
+
+const startListenerPolling = () => {
+  if (templateStorage.getItem(STORAGE_LISTENER_REGISTERED) || templateStorage.getItem(STORAGE_LISTENER_POLLING)) {
+    return;
+  }
+  templateStorage.setItem(STORAGE_LISTENER_POLLING, true);
+  templateStorage.setItem(STORAGE_LISTENER_DEADLINE, getTimestampMillis() + LISTENER_POLL_TIMEOUT_MS);
+  pollForListener();
+};
+
+// Run once per page. Later firings (for example a cf_after_consent_update
+// trigger) only report success: the listener registered by the first firing
+// already passes every consent change to Google Consent Mode. Only if the
+// first firing gave up waiting for the banner, a later firing reads the stored
+// consent again and retries the registration.
+if (templateStorage.getItem(STORAGE_INITIALIZED)) {
+  if (!templateStorage.getItem(STORAGE_LISTENER_REGISTERED) && !templateStorage.getItem(STORAGE_LISTENER_POLLING)) {
+    applyStoredConsent();
+    startListenerPolling();
+  }
+  data.gtmOnSuccess();
+} else {
+  templateStorage.setItem(STORAGE_INITIALIZED, true);
+  main(data);
+  logToConsole(data);
+}
 
 
 ___WEB_PERMISSIONS___
@@ -831,6 +911,16 @@ ___WEB_PERMISSIONS___
     },
     "clientAnnotations": {
       "isEditedByUser": true
+    },
+    "isRequired": true
+  },
+  {
+    "instance": {
+      "key": {
+        "publicId": "access_template_storage",
+        "versionId": "1"
+      },
+      "param": []
     },
     "isRequired": true
   },
