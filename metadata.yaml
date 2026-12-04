@@ -1,5 +1,5 @@
 homepage: "https://cookiefirst.com"
-documentation: "https://support.cookiefirst.com/hc/en-us/articles/4410412855441-Google-Tag-Manager-and-Google-Consent-Mode-v2"
+documentation: "https://cookiefirst.com/docs/troubleshoot-and-fix-google-consent-mode/"
 versions:
   # Latest version
   - sha: 982956f4be50c7014242099299cc6197ed734037
